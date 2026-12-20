@@ -79,15 +79,16 @@
 //     would cross sessions); the CALLER declares cacheability (an agent's
 //     "default" session id / empty cwd is non-cacheable).
 //   - Reuse json-utils.writeJsonAtomic (tmp + rename) so a concurrent reader
-//     never sees a half-written file. The promotion no-clobber path additionally
-//     uses tmp + linkSync (atomic create-if-absent) so a stale v1→v2 promotion
-//     never overwrites a concurrent fresh v2 (plan §5.5/§6.10).
+//     never sees a half-written file. On Android, both v2 writers serialize via
+//     the system flock utility and use the same lock before the atomic rename;
+//     other platforms retain the hard-link no-clobber promotion path.
 //   - Zero third-party deps. Zero require of ./shared-process.js (see above).
 
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const crypto = require("crypto");
+const childProcess = require("child_process");
 const { writeJsonAtomic } = require("./json-utils");
 
 const CACHE_PREFIX = "clawd-pidcache-";
@@ -337,14 +338,89 @@ function readPidCacheV2(namespace, sessionId, cacheCwd) {
   }
 }
 
+// Android/Termux denies linkSync() in its app-private tmp filesystem. Keep the
+// cache's reader contract (complete old JSON or complete new JSON) by running
+// BOTH v2 writer operations under one per-key kernel lock and committing through
+// the existing sibling-temp + rename helper. The lock file is dot-prefixed so
+// classifyPidCacheName() and the stale-cache sweep never mistake it for a cache.
+//
+// flock's bounded wait lets an authoritative fresh write run immediately after
+// a promotion instead of losing to a transient lock conflict. -F is important:
+// flock execs the worker in-place, so a spawnSync timeout kills the lock holder
+// itself rather than releasing a parent lock while a detached worker continues.
+const ANDROID_FLOCK_WAIT_SECONDS = "1";
+const ANDROID_FLOCK_TIMEOUT_MS = 1500;
+
+function writeV2WithAndroidLock(file, operation, payload) {
+  const lockPath = path.join(path.dirname(file), `.${path.basename(file)}.lock`);
+  let lockFd;
+  try {
+    // O_NOFOLLOW prevents a pre-existing symlink from redirecting the lock to
+    // an unrelated file. Fail closed if this runtime cannot provide that flag.
+    const noFollow = fs.constants.O_NOFOLLOW;
+    if (!Number.isInteger(noFollow)) return false;
+    lockFd = fs.openSync(
+      lockPath,
+      fs.constants.O_CREAT | fs.constants.O_RDWR | noFollow,
+      0o600
+    );
+    if (!fs.fstatSync(lockFd).isFile()) return false;
+    fs.fchmodSync(lockFd, 0o600);
+  } catch {
+    return false;
+  } finally {
+    if (lockFd !== undefined) {
+      try { fs.closeSync(lockFd); } catch {}
+    }
+  }
+
+  let result;
+  try {
+    result = childProcess.spawnSync(
+      "flock",
+      [
+        "-w", ANDROID_FLOCK_WAIT_SECONDS,
+        "-E", "73",
+        "-F",
+        lockPath,
+        process.execPath,
+        path.join(__dirname, "pid-cache-write-worker.js"),
+        operation,
+        file,
+      ],
+      {
+        input: JSON.stringify(payload),
+        encoding: "utf8",
+        timeout: ANDROID_FLOCK_TIMEOUT_MS,
+        maxBuffer: 64 * 1024,
+        windowsHide: true,
+      }
+    );
+  } catch {
+    return false;
+  }
+
+  if (!result || result.error || result.signal || result.status !== 0) return false;
+  const outcome = String(result.stdout || "").trim();
+  if (operation === "write") return outcome === "written";
+  if (operation === "write-if-absent") {
+    return outcome === "created" || outcome === "exists" ? outcome : false;
+  }
+  return false;
+}
+
 // Overwriting atomic write (tmp + rename), for the authoritative `start`/`event`
 // fresh path. Callers MUST only pass a non-degraded subset (snapshotOk &&
 // agentPid). Returns false when caching is disabled or the write fails.
 function writePidCacheV2(namespace, sessionId, cacheCwd, subset) {
   const file = cacheFilePathV2(namespace, sessionId, cacheCwd);
   if (!file) return false;
+  const payload = v2Payload(namespace, cacheCwd, subset);
+  if (process.platform === "android") {
+    return writeV2WithAndroidLock(file, "write", payload) === true;
+  }
   try {
-    writeJsonAtomic(file, v2Payload(namespace, cacheCwd, subset));
+    writeJsonAtomic(file, payload);
     return true;
   } catch {
     return false;
@@ -359,15 +435,23 @@ function writePidCacheV2(namespace, sessionId, cacheCwd, subset) {
 //               overwrite it. This is exactly what keeps a stale promotion from
 //               clobbering a concurrent fresh SessionStart v2 — the documented
 //               recheck-is-not-CAS residual (plan §6.10) is closed by it;
-//   false     — the write/link failed for another reason (e.g. a filesystem
-//               without hard-link support). The caller falls back to returning
-//               the validated v1 WITHOUT deleting it, and never spawns.
-// Uses a sibling temp + linkSync: link is an atomic O_EXCL-style create, so a
-// concurrent fresh v2 (written via writePidCacheV2's tmp+rename) is never
-// overwritten. Never throws.
+//   false     — the write/lock failed. The caller falls back to returning the
+//               validated v1 WITHOUT deleting it, and never spawns.
+// On Android, every in-repo v2 writer uses the same per-key flock. Under that
+// lock, checking for an existing directory entry and then atomically renaming
+// the completed temp file is no-clobber with respect to all cooperating writers.
+// Other platforms retain linkSync's kernel-level create-if-absent guarantee.
+// Never throws.
 function writePidCacheV2IfAbsent(namespace, sessionId, cacheCwd, subset) {
   const file = cacheFilePathV2(namespace, sessionId, cacheCwd);
   if (!file) return false;
+  if (process.platform === "android") {
+    return writeV2WithAndroidLock(
+      file,
+      "write-if-absent",
+      v2Payload(namespace, cacheCwd, subset)
+    );
+  }
   const dir = path.dirname(file);
   const base = path.basename(file);
   const tmpPath = path.join(
