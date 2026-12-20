@@ -97,6 +97,10 @@ const CACHE_PREFIX = "clawd-pidcache-";
 // classification is unambiguous.
 const CACHE_PREFIX_V2 = "clawd-pidcache2-";
 const CACHE_VERSION_V2 = 2;
+// Node platform is immutable in production. Capture it at module load so test
+// harnesses that temporarily spoof process.platform for resolver coverage do
+// not switch the filesystem writer away from the host OS implementation.
+const IS_ANDROID = process.platform === "android";
 // Sweep-only age floor: a file must be idle (mtime) at least this long before
 // it is even considered for cleanup. This is NOT a read-validity clock (see
 // module doc above) — it only bounds how eagerly the low-frequency
@@ -416,7 +420,7 @@ function writePidCacheV2(namespace, sessionId, cacheCwd, subset) {
   const file = cacheFilePathV2(namespace, sessionId, cacheCwd);
   if (!file) return false;
   const payload = v2Payload(namespace, cacheCwd, subset);
-  if (process.platform === "android") {
+  if (IS_ANDROID) {
     return writeV2WithAndroidLock(file, "write", payload) === true;
   }
   try {
@@ -445,7 +449,7 @@ function writePidCacheV2(namespace, sessionId, cacheCwd, subset) {
 function writePidCacheV2IfAbsent(namespace, sessionId, cacheCwd, subset) {
   const file = cacheFilePathV2(namespace, sessionId, cacheCwd);
   if (!file) return false;
-  if (process.platform === "android") {
+  if (IS_ANDROID) {
     return writeV2WithAndroidLock(
       file,
       "write-if-absent",
