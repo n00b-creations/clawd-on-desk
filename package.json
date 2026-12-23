@@ -18,7 +18,7 @@
     "verify:electron": "node scripts/verify-electron-install.js",
     "postinstall": "node scripts/verify-electron-install.js --context postinstall",
     "test": "node test/run-tests.js",
-    "test:pid-cache": "node --test test/pid-cache.test.js test/pid-resolver-context.test.js test/pid-cache-android-lock.test.js",
+    "test:pid-cache": "node --test --test-concurrency=1 test/pid-cache.test.js test/pid-resolver-context.test.js test/pid-cache-android-lock.test.js",
     "audit:assets": "node scripts/audit-repository-assets.js",
     "audit:pr-history-assets": "node scripts/audit-pr-history-assets.js",
     "audit:native-package": "node scripts/audit-packaged-native.js",
